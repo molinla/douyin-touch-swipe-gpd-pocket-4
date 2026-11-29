@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         抖音触屏优化GPD Pocket 4专版
 // @namespace    local.douyin-touch-swipe
-// @version      1.4.7
+// @version      1.4.8
 // @homepageURL  https://github.com/molinla/douyin-touch-swipe-gpd-pocket-4
 // @supportURL   https://github.com/molinla/douyin-touch-swipe-gpd-pocket-4/issues
 // @description  为 GPD Pocket 4 优化抖音网页版推荐页。首次触控引导，滑动切换视频或开关评论，长按倍速、拖动进度、自动开声和全屏自动隐藏底栏。
@@ -18,6 +18,7 @@
   const SLIDE = '[data-e2e="feed-item"], .dySwiperSlide.page-recommend-container';
   const ACTIVE_VIDEO = '[data-e2e="feed-active-video"]';
   const LIVE = '[data-e2e="feed-live"]';
+  const SITE_GUIDE = '#douyin-web-recommend-guide-mask, [data-e2e="recommend-guide-mask"]';
   const COMMENT_BUTTON = '[data-e2e="feed-comment-icon"]';
   const SPEED_BUTTONS = `${COMMENT_BUTTON}, [data-e2e="video-player-collect"], [data-e2e="video-avatar"]`;
   const COMMENT_PANEL = '#relatedVideoCard';
@@ -138,10 +139,11 @@
     button.append(icon);
 
     const style = document.createElement('style');
-    const idlePlayer = `#slidelist .xgplayer[${HIDE_CONTROLS}]`;
+    const idle = `.xgplayer[${HIDE_CONTROLS}]`;
+    const idlePlayer = `#slidelist ${idle}`;
     const videoContainer = ':is(xg-video-container, .xg-video-container)';
     const idleControls = `${idlePlayer} :is(${PLAYER_CONTROLS}),
-      #slidelist .basePlayerContainer:has([${HIDE_CONTROLS}]) :is(${FEED_OVERLAYS})`;
+      #slidelist :is(${ACTIVE_VIDEO}, .basePlayerContainer):has(${idle}) :is(${FEED_OVERLAYS})`;
     style.textContent = `
       [data-douyin-touch-nav="collapsed"] {
         --navigation-width: 52px;
@@ -338,11 +340,12 @@
     let player = null;
     let timer = 0;
     let lastActivity = 0;
-    const heldPointers = new Set();
+    const heldMousePointers = new Set();
+    const directPointers = new Set();
 
     function hideWhenIdle() {
       timer = 0;
-      if (!player || heldPointers.size) return;
+      if (!player || heldMousePointers.size || (seeking?.player === player && seeking.preview)) return;
       const remaining = CONTROLS_IDLE_MS - (performance.now() - lastActivity);
       if (remaining > 0) {
         timer = setTimeout(hideWhenIdle, remaining);
@@ -351,11 +354,15 @@
       }
     }
 
+    function resumeIdle() {
+      if (player && !timer && !player.hasAttribute(HIDE_CONTROLS)) hideWhenIdle();
+    }
+
     function reveal() {
       if (!player) return;
       player.removeAttribute(HIDE_CONTROLS);
       lastActivity = performance.now();
-      if (!timer && !heldPointers.size) timer = setTimeout(hideWhenIdle, CONTROLS_IDLE_MS);
+      resumeIdle();
     }
 
     function sync() {
@@ -368,14 +375,25 @@
       player?.removeAttribute(HIDE_CONTROLS);
       player = next;
       player?.setAttribute(FULLSCREEN_PLAYER, '');
-      heldPointers.clear();
+      heldMousePointers.clear();
       reveal();
     }
 
     function pointerActivity(event) {
-      if (!player) return;
-      if (event.type === 'pointerdown') heldPointers.add(event.pointerId);
-      if (event.type === 'pointerup' || event.type === 'pointercancel') heldPointers.delete(event.pointerId);
+      const start = event.type === 'pointerdown';
+      const end = event.type === 'pointerup' || event.type === 'pointercancel';
+      if (event.pointerType !== 'mouse') {
+        if (start) directPointers.add(event.pointerId);
+        if (end) directPointers.delete(event.pointerId);
+        return;
+      }
+      if (end) heldMousePointers.delete(event.pointerId);
+      // 触屏接触和兼容鼠标事件可能先于长按识别，只在手势确认后唤醒。
+      if (!player || directPointers.size || gesture?.releaseSpeed || event.sourceCapabilities?.firesTouchEvents) {
+        if (end) resumeIdle();
+        return;
+      }
+      if (start) heldMousePointers.add(event.pointerId);
       reveal();
     }
 
@@ -383,18 +401,23 @@
     for (const event of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
       window.addEventListener(event, pointerActivity, options);
     }
-    for (const event of ['keydown', 'wheel', 'touchstart', 'touchend', 'touchcancel']) {
+    window.addEventListener('click', (event) => {
+      if (event.isTrusted && player?.closest('#slidelist')?.contains(event.target)) reveal();
+    }, options);
+    for (const event of ['keydown', 'wheel']) {
       window.addEventListener(event, reveal, options);
     }
     window.addEventListener('blur', () => {
-      heldPointers.clear();
-      reveal();
+      heldMousePointers.clear();
+      directPointers.clear();
+      resumeIdle();
     });
     document.addEventListener('fullscreenchange', sync);
     FULLSCREEN_DISPLAY.addEventListener('change', sync);
     window.navigation?.addEventListener('navigatesuccess', sync);
     new MutationObserver(sync).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'data-e2e'] });
     sync();
+    return { reveal, resumeIdle };
   }
 
   function getSwitchAction(swipe, next) {
@@ -692,6 +715,7 @@
     seeking = null;
     scrub.preview?.remove();
     scrub.player.removeAttribute(SCRUBBING);
+    fullscreenControls.resumeIdle();
   }
 
   function isScrubCancelled(scrub, y) {
@@ -738,7 +762,10 @@
     }
     if (Math.abs(event.clientX - scrub.startX) >= SEEK_DRAG_START) scrub.moved = true;
     scrub.cancelled = isScrubCancelled(scrub, event.clientY);
-    if (scrub.moved || scrub.cancelled || scrub.preview) showScrub(scrub, event.clientX);
+    if (scrub.moved || scrub.cancelled || scrub.preview) {
+      fullscreenControls.reveal();
+      showScrub(scrub, event.clientX);
+    }
   }
 
   function endScrub(event) {
@@ -748,6 +775,7 @@
     const shouldSeek = event.type === 'pointerup' && !isScrubCancelled(scrub, event.clientY)
       && (scrub.moved || (scrub.seekOnTap && !scrub.preview)
         || Math.abs(event.clientX - scrub.startX) >= SEEK_DRAG_START);
+    if (shouldSeek || (scrub.preview && event.type === 'pointerup')) fullscreenControls.reveal();
     cancelScrub();
     if (shouldSeek) {
       seekAt(scrub, event.clientX);
@@ -772,8 +800,7 @@
     seekTouchId = null;
   });
   window.addEventListener('pagehide', cancelScrub);
-  // 先判断落点是否命中已显示的进度条，再处理唤醒自动隐藏的控制区。
-  installFullscreenControls();
+  const fullscreenControls = installFullscreenControls();
 
   function installTouchGuide() {
     const storageKey = 'douyin-touch-guide-v1';
@@ -786,8 +813,10 @@
     overlay.id = 'douyin-touch-guide';
     overlay.hidden = true;
     overlay.innerHTML = `
+      <div class="dt-guide-shade" aria-hidden="true"><div class="dt-guide-cutout"></div></div>
       <div class="dt-guide-spot" aria-hidden="true"></div>
       <section class="dt-guide-card" aria-labelledby="dt-guide-title">
+        <div class="dt-guide-icon" aria-hidden="true"></div>
         <div class="dt-guide-progress"></div>
         <div aria-live="polite" aria-atomic="true">
           <h2 id="dt-guide-title"></h2>
@@ -803,32 +832,60 @@
     style.textContent = `
       #douyin-touch-guide { position: fixed; inset: 0; z-index: 2147483646; pointer-events: none; overflow: hidden; }
       #douyin-touch-guide [hidden] { display: none !important; }
-      #douyin-touch-guide[data-no-spot] { background: rgba(4, 5, 10, .56); }
+      .dt-guide-shade { position: absolute; inset: 0; }
+      .dt-guide-cutout { position: absolute; border-radius: 12px; box-shadow: 0 0 0 150vmax rgba(4, 5, 10, .74); }
+      .dt-guide-shade[data-no-spot] { background: rgba(4, 5, 10, .74); }
       .dt-guide-spot {
         position: absolute; box-sizing: border-box; border: 2px dashed rgba(255, 255, 255, .94);
-        border-radius: 13px; box-shadow: 0 0 0 150vmax rgba(4, 5, 10, .64);
+        border-radius: 12px;
       }
       .dt-guide-card {
-        position: absolute; box-sizing: border-box; width: min(318px, calc(100% - 24px)); max-height: calc(100% - 24px);
-        overflow: auto; padding: 17px 18px 14px; pointer-events: auto; border: 1px solid rgba(255, 255, 255, .16);
-        border-radius: 16px; background: #22232c; color: #fff; box-shadow: 0 12px 40px rgba(0, 0, 0, .48);
-        font: 14px/1.55 system-ui, sans-serif;
+        position: absolute; box-sizing: border-box; width: min(400px, calc(100% - 24px)); max-height: calc(100% - 24px);
+        overflow: auto; padding: 8px 14px; color: #fff; text-align: center;
+        background: radial-gradient(ellipse, rgba(5, 6, 11, .83) 32%, transparent 73%);
+        font: 15px/1.45 system-ui, sans-serif; text-shadow: 0 1px 6px #000, 0 1px 14px #000;
       }
-      .dt-guide-card h2 { margin: 5px 0 6px; color: inherit; font: 700 18px/1.35 system-ui, sans-serif; }
+      .dt-guide-icon {
+        display: grid; place-items: center; width: 58px; height: 58px; margin: 0 auto 7px; box-sizing: border-box;
+        border-radius: 18px; border: 1px solid rgba(255, 255, 255, .48); background: rgba(22, 22, 32, .78);
+        font: 700 36px/1 system-ui, sans-serif; color: #fff;
+      }
+      .dt-guide-icon[data-step="0"]::before {
+        content: ''; width: 28px; height: 20px; border: 2px solid currentColor; border-radius: 5px;
+        background: linear-gradient(to right, transparent 7px, currentColor 7px 9px, transparent 9px);
+      }
+      .dt-guide-icon[data-step="4"]::before {
+        content: ''; width: 35px; height: 15px;
+        background: radial-gradient(circle, #fff 0 4px, transparent 5px),
+          linear-gradient(to right, #ff3c63 50%, #92929c 50%) center / 100% 3px no-repeat;
+      }
+      .dt-guide-card h2 { margin: 3px 0 6px; color: inherit; font: 750 22px/1.25 system-ui, sans-serif; }
       .dt-guide-progress, .dt-guide-copy { color: #dedfe7; }
       .dt-guide-progress { font-size: 12px; }
       .dt-guide-copy { margin: 0; }
-      .dt-guide-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; margin-top: 12px; }
+      .dt-guide-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 12px; }
       .dt-guide-actions button {
-        min-height: 40px; padding: 0 12px; border: 0; border-radius: 9px; touch-action: manipulation;
-        color: #fff; background: rgba(255, 255, 255, .09); font: 600 13px system-ui, sans-serif; cursor: pointer;
+        min-height: 40px; padding: 0 13px; border: 0; border-radius: 12px; touch-action: manipulation; pointer-events: auto;
+        color: #fff; background: #292a34; font: 600 14px system-ui, sans-serif; cursor: pointer;
       }
-      .dt-guide-actions button[data-guide="skip"] { margin-right: auto; background: transparent; color: #dedfe7; }
       .dt-guide-actions button[data-guide="next"] { background: #d91d48; }
       .dt-guide-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+      @media (max-height: 560px) {
+        .dt-guide-card { width: min(350px, calc(100% - 24px)); font-size: 14px; }
+        .dt-guide-icon { width: 42px; height: 42px; margin-bottom: 4px; border-radius: 12px; font-size: 26px; }
+        .dt-guide-card h2 { font-size: 18px; }
+        .dt-guide-actions { margin-top: 7px; }
+      }
+      @media (max-height: 330px) {
+        .dt-guide-card { pointer-events: auto; }
+        .dt-guide-icon { display: none; }
+      }
     `;
+    const shade = overlay.querySelector('.dt-guide-shade');
+    const cutout = shade.firstElementChild;
     const spot = overlay.querySelector('.dt-guide-spot');
     const card = overlay.querySelector('.dt-guide-card');
+    const icon = card.querySelector('.dt-guide-icon');
     const progressText = card.querySelector('.dt-guide-progress');
     const title = card.querySelector('h2');
     const copy = card.querySelector('p');
@@ -848,12 +905,12 @@
     let readyToStart = false;
 
     const steps = [
-      { title: '展开与收起导航', detail: '点左上角虚线框里的按钮，展开导航。' },
-      { title: '左滑打开评论', detail: '在视频画面上向左滑，打开评论区。', },
-      { title: '右滑关闭评论', detail: '在评论列表或视频画面上向右滑，收起评论区。' },
-      { title: '上下滑切换视频', detail: '上滑看下一条，下滑回到上一条。普通视频两侧长按可临时开启 2 倍速。' },
-      { title: '拖动进度条', detail: '按住底部虚线框里的进度条左右拖动，松手跳到对应时间。向上滑可取消。' },
-      { title: '全屏自动隐藏底栏', detail: '点全屏按钮。全屏空闲 3 秒后，进度条、底部信息和右侧按钮会自动隐藏。轻触画面可再次显示。' },
+      { title: '展开与收起导航', icon: '', detail: '点左上角虚线框里的按钮，展开导航。' },
+      { title: '左滑打开评论', icon: '←', detail: '在视频画面上向左滑，打开评论区。' },
+      { title: '右滑关闭评论', icon: '→', detail: '在评论列表或视频画面上向右滑，收起评论区。' },
+      { title: '上下滑切换视频', icon: '↕', detail: '上滑看下一条，下滑回到上一条。普通视频两侧长按可临时开启 2 倍速。' },
+      { title: '拖动进度条', icon: '', detail: '按住底部虚线框里的进度条左右拖动，松手跳到对应时间。向上滑可取消。' },
+      { title: '全屏自动隐藏底栏', icon: '⛶', detail: '点全屏按钮。全屏空闲 3 秒后，进度条、底部信息和右侧按钮会自动隐藏。轻触画面可再次显示。' },
     ];
 
     function rect(element, includeHidden = false) {
@@ -871,20 +928,24 @@
         width: area.width * .76, height: area.height * .48 };
     }
 
-    function place(area) {
+    function place(area, frame) {
       const width = card.offsetWidth;
       const height = card.offsetHeight;
       const clamp = (value, max) => Math.max(12, Math.min(max - 12, value));
-      let left = (innerWidth - width) / 2;
-      let top = innerHeight - height - 18;
+      let left = clamp(frame.left + (frame.width - width) / 2, innerWidth - width);
+      let top = clamp(frame.top + (frame.height - height) / 2, innerHeight - height);
+      const rightInset = innerWidth - frame.left - frame.width;
+      const bottomInset = innerHeight - frame.top - frame.height;
+      shade.style.clipPath = `inset(${frame.top}px ${rightInset}px ${bottomInset}px ${frame.left}px round 12px)`;
       if (area) {
         const { left: x, top: y, width: w, height: h } = area;
         const centerX = clamp(x + (w - width) / 2, innerWidth - width);
         const centerY = clamp(y + (h - height) / 2, innerHeight - height);
-        const candidates = [[centerX, y + h + 12], [centerX, y - height - 12],
+        const candidates = [[left, top], [centerX, y + h + 12], [centerX, y - height - 12],
           [x + w + 12, centerY], [x - width - 12, centerY]];
         const unobstructed = candidates.find(([cx, cy]) => cx >= 12 && cy >= 12
-          && cx + width <= innerWidth - 12 && cy + height <= innerHeight - 12);
+          && cx + width <= innerWidth - 12 && cy + height <= innerHeight - 12
+          && (cx + width + 8 <= x || cx >= x + w + 8 || cy + height + 8 <= y || cy >= y + h + 8));
         if (unobstructed) {
           [left, top] = unobstructed;
         } else {
@@ -897,9 +958,13 @@
         }
       }
       spot.hidden = !area;
-      overlay.toggleAttribute('data-no-spot', !area);
-      if (area) Object.assign(spot.style, { left: area.left + 'px', top: area.top + 'px',
-        width: area.width + 'px', height: area.height + 'px' });
+      cutout.hidden = !area;
+      shade.toggleAttribute('data-no-spot', !area);
+      if (area) {
+        const position = { left: area.left + 'px', top: area.top + 'px', width: area.width + 'px', height: area.height + 'px' };
+        Object.assign(spot.style, position);
+        Object.assign(cutout.style, position);
+      }
       card.style.left = clamp(left, innerWidth - width) + 'px';
       card.style.top = clamp(top, innerHeight - height) + 'px';
     }
@@ -930,7 +995,7 @@
       pendingFrame = 0;
       const feed = document.getElementById('slidelist');
       const sidebar = document.getElementById('douyin-touch-sidebar-toggle');
-      const siteGuide = document.querySelector('[data-e2e="recommend-guide-mask"]');
+      const siteGuide = document.querySelector(SITE_GUIDE);
       const login = document.querySelector('#douyin_login_landing_flat_container, .trust-login-dialog-button-cancel');
       if (!isRecommendPage() || !feed || !sidebar || rect(siteGuide) || rect(login)) {
         overlay.hidden = true;
@@ -955,6 +1020,11 @@
       const panel = active?.querySelector(COMMENT_PANEL);
       const comments = Boolean(rect(panel) && panel.querySelector('#semiTabcomment[aria-selected="true"]'));
       const fullscreen = isFeedFullscreen(feed);
+      const frame = rect(player) || rect(feed);
+      if (!frame) {
+        overlay.hidden = true;
+        return;
+      }
       const stage = swipeArea(rect(video) || rect(feed));
       const rail = rect(player?.querySelector(PROGRESS), true);
       let area;
@@ -1014,12 +1084,14 @@
       if (rendered !== content) {
         rendered = content;
         progressText.textContent = '触控引导 ' + (step + 1) + ' / ' + steps.length;
+        icon.dataset.step = step;
+        icon.textContent = steps[step].icon;
         title.textContent = steps[step].title;
         copy.textContent = detail;
         back.hidden = step === 0;
         next.textContent = step === steps.length - 1 ? '完成' : '下一步';
       }
-      place(area);
+      place(area, frame);
     }
 
     function schedule() {
@@ -1190,10 +1262,15 @@
     const canSwitch = shouldSwitch && isRecommendPage() && swipe.card.isConnected
       && !nativeAlreadySwitched(swipe);
     if (horizontal) {
-      if (canSwitch) setComments(swipe.activeVideo, dx < 0);
+      if (canSwitch) {
+        fullscreenControls.reveal();
+        setComments(swipe.activeVideo, dx < 0);
+      }
       return;
     }
-    finishSwipe(swipe, canSwitch ? getSwitchAction(swipe, dy < 0) : null);
+    const action = canSwitch ? getSwitchAction(swipe, dy < 0) : null;
+    if (action) fullscreenControls.reveal();
+    finishSwipe(swipe, action);
   }, { capture: true, passive: false });
 
   window.addEventListener('contextmenu', (event) => {

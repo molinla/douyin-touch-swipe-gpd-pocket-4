@@ -8,7 +8,7 @@ const marker = 'data-douyin-touch-controls-idle';
 
 (async () => {
   const context = await chromium.launchPersistentContext(browserProfile, {
-    channel: 'chrome', headless: false, hasTouch: !process.env.DOUYIN_MOUSE_SEEK, viewport: null,
+    channel: 'chrome', headless: false, chromiumSandbox: true, hasTouch: !process.env.DOUYIN_MOUSE_SEEK, viewport: null,
   });
   try {
     await context.addInitScript({ content: loadTestScript() });
@@ -16,9 +16,8 @@ const marker = 'data-douyin-touch-controls-idle';
     page.on('pageerror', error => console.log('page-error',error.message));
     await page.goto('https://www.douyin.com/jingxuan', { waitUntil: 'domcontentloaded', timeout: 30000 });
     const dismiss = async () => {
-      for (const item of [page.locator('.trust-login-dialog-button-cancel'), page.getByText('我知道了', { exact: true }).first()]) {
-        if (await item.isVisible()) await item.click({ timeout: 1800 }).catch(() => {});
-      }
+      const login = page.locator('.trust-login-dialog-button-cancel');
+      if (await login.isVisible()) await login.click({ timeout: 1800 });
     };
     await dismiss();
     await page.locator('a[href*="recommend=1"]').filter({ hasText: '推荐' }).first().click({ timeout: 16000 });
@@ -29,7 +28,13 @@ const marker = 'data-douyin-touch-controls-idle';
     const player = page.locator(`${active} .xgplayer`).first();
     await player.locator('video').waitFor({ state: 'visible', timeout: 12000 });
     await page.waitForFunction(selector => document.querySelector(selector)?.closest('[data-e2e="feed-item"]')?.nextElementSibling?.querySelector('[data-e2e="feed-video"]'), active, { timeout: 14000 });
-    await page.waitForTimeout(450);
+    const nativeGuide = page.locator('[data-e2e="recommend-guide-mask"]').first();
+    const nativeDismiss = nativeGuide.getByRole('button', { name: '我知道了', exact: true });
+    await nativeDismiss.waitFor({ state: 'visible', timeout: 4500 }).catch(() => {});
+    if (await nativeDismiss.isVisible()) {
+      await nativeDismiss.click({ timeout: 4000 });
+      await nativeGuide.waitFor({ state: 'hidden', timeout: 4000 });
+    }
     const current = () => page.locator(active).first().getAttribute('data-e2e-vid');
     const initial = await current();
     const next = await page.locator(active).first().evaluate(el => el.closest('[data-e2e="feed-item"]').nextElementSibling?.querySelector('[data-e2e="feed-video"]')?.getAttribute('data-e2e-vid'));
@@ -79,13 +84,14 @@ const marker = 'data-douyin-touch-controls-idle';
       }
       await touch('touchStart',.24);
       if (hidden) {
-        assert.equal(await player.getAttribute(marker),null);
+        assert.notEqual(await player.getAttribute(marker),null);
         assert.ok(Math.abs(await ratio() - .12) < .05);
       }
       await touch('touchMove',.41);
       await page.waitForTimeout(145);
       await touch('touchMove',.63);
       await scrubPreview.waitFor({state:'visible'});
+      if (hidden) assert.equal(await player.getAttribute(marker),null);
       const expected = await media.evaluate(el => Math.floor(el.duration * .63));
       const look = await scrubPreview.evaluate(el => {
         const fill=el.querySelector('.douyin-touch-scrub-fill');
@@ -280,13 +286,24 @@ const marker = 'data-douyin-touch-controls-idle';
       assert.deepEqual((await readLayout()).video, clearBeforeIdle.video);
       console.log(mode, '全屏空闲时画面等比居中，唤醒底栏后恢复原布局');
       if (mode === 'native') {
-        await page.waitForFunction(([selector,attribute]) => document.querySelector(`${selector} .xgplayer`)?.hasAttribute(attribute),[active,marker],{timeout:4800});
-        await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
+        await waitForIdleControls();
+        const videoBox = await media.boundingBox();
+        const hold = {x:Math.round(videoBox.x + videoBox.width * .13),y:Math.round(videoBox.y + videoBox.height * .44),id:1};
+        const touch = (type, touchPoints) => cdp.send('Input.dispatchTouchEvent',{type,touchPoints});
+        const rate = await media.evaluate(el => el.playbackRate);
+        await touch('touchStart',[hold]);
+        assert.notEqual(await player.getAttribute(marker),null);
+        await page.waitForFunction(selector => document.querySelector(`${selector} video`)?.playbackRate === 2, active, {timeout:3000});
+        await touch('touchMove',[{...hold,x:hold.x + 3}]);
+        assert.notEqual(await player.getAttribute(marker),null);
+        await touch('touchEnd',[]);
+        assert.equal(await media.evaluate(el => el.playbackRate),rate);
+        assert.notEqual(await player.getAttribute(marker),null);
+        const pausedBefore = await media.evaluate(el => el.paused);
+        await page.touchscreen.tap(x,y);
         await page.waitForFunction(([selector,attribute]) => !document.querySelector(`${selector} .xgplayer`)?.hasAttribute(attribute),[active,marker],{timeout:3000});
-        await page.waitForTimeout(3150);
-        assert.equal(await player.getAttribute(marker),null);
-        await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
-        console.log('触摸重新显示底部控制区，手指按住时不会自动隐藏');
+        await page.waitForFunction(([selector, paused]) => document.querySelector(`${selector} video`)?.paused !== paused, [active,pausedBefore], {timeout:3000});
+        console.log('全屏长按倍速保持控件隐藏，点按可切换播放状态并唤醒控件');
       }
       await setClear(false);
 
